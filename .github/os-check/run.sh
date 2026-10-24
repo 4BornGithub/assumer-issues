@@ -38,7 +38,7 @@ publish() {
     local dest="$OUT/results/$REQUEST_ID/$OS_LABEL"
     rm -rf "$dest" && mkdir -p "$dest" && cp -R "$RES/." "$dest/"
     git -C "$OUT" add -A
-    git -C "$OUT" -c user.name=os-check -c user.email=os-check@users.noreply.github.com \
+    git -C "$OUT" -c user.name=Bhautik-4B -c user.email=4bornbhautik@gmail.com \
       commit -qm "os-check $CHECK $OS_LABEL $REQUEST_ID" || exit 1
     auth git -C "$OUT" push -q "https://github.com/$PRIVATE.git" HEAD:os-results 2>>"$SETUP_LOG" && { [ "$ok" = true ]; exit $?; }
     sleep $((i * 4 + RANDOM % 5))

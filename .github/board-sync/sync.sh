@@ -16,8 +16,8 @@ NOW=$(date -u +%FT%TZ)
 # The id Claude sends with a dispatch, echoed in status.json so it can tell its own run has finished.
 REQUEST_ID=$(jq -r '.client_payload.request_id // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null)
 
-git config --global user.name "board-sync"
-git config --global user.email "board-sync@users.noreply.github.com"
+git config --global user.name "Bhautik-4B"
+git config --global user.email "4bornbhautik@gmail.com"
 
 # Snapshot branch (created on first run).
 if git clone -q --depth 1 --branch board-sync "$REMOTE" "$WORK/sync" 2>/dev/null; then :; else
