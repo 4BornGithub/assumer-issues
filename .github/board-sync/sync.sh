@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Board sync for project users/4BornGithub/projects/26. Runs in the public assumer-issues repo; everything it
 # reads or writes lives in the private repo 4BornGithub/assumer-releases:
-#   branch board-requests  requests/<id>.json  {"issue": 465, "status": "Done – not deployed"}  (written by Claude)
+#   branch board-requests  requests/<id>.json  one request each, e.g. {"issue": 465, "status": "Done – not deployed"}
+#                          (written by Claude; every action is listed above apply_request below)
 #   branch board-sync      board.json, board.md, fields.json, status.json, results/<id>.json   (written here)
 # A request is applied once: its result file marks it done. Column names match ignoring case, spaces and dashes.
 # GH_TOKEN: classic token with the `project` and `repo` scopes (secret PROJECT_TOKEN). Nothing is printed.
@@ -16,8 +17,8 @@ NOW=$(date -u +%FT%TZ)
 # The id Claude sends with a dispatch, echoed in status.json so it can tell its own run has finished.
 REQUEST_ID=$(jq -r '.client_payload.request_id // empty' "${GITHUB_EVENT_PATH:-/dev/null}" 2>/dev/null)
 
-git config --global user.name "Bhautik-4B"
-git config --global user.email "4bornbhautik@gmail.com"
+git config --global user.name "Bhautik-10"
+git config --global user.email "bhautik.4born.dev@gmail.com"
 
 # Snapshot branch (created on first run).
 if git clone -q --depth 1 --branch board-sync "$REMOTE" "$WORK/sync" 2>/dev/null; then :; else
@@ -111,38 +112,126 @@ read_board || {
   READ_FAILED="could not read the whole board ($(cat "$WORK/why" 2>/dev/null || echo unknown); $RATE); the previous snapshot is kept"
 }
 
-# Apply new move requests.
+# Apply new requests. Each file in board-requests/requests/<id>.json is one request; "action" picks what it does and
+# defaults to "status", so the older {"issue": N, "status": "..."} files work as before. Requests run in file-name
+# order (start ids with a UTC timestamp). Issues are always in $PRIVATE. Every request gets results/<id>.json.
+#   status    {"issue":N, "status":"In Progress"}                       move the card (adds it to the board first)
+#   add       {"issue":N, "status":"..."?}                              put the issue on the board
+#   remove    {"issue":N}                                               take the card off the board; the issue stays
+#   create    {"title":"...", "body":"..."?, "labels":[]?, "assignees":[]?, "status":"..."?}   new issue on the board
+#   update    {"issue":N, "title"?, "body"?, "state":"open|closed"?, "state_reason":"completed|not_planned"?}
+#   assign    {"issue":N, "assignees":["login"]}     unassign  {"issue":N, "assignees":["login"]}
+#   label     {"issue":N, "add":["bug"]?, "remove":["ui/ux"]?}
+#   comment   {"issue":N, "body":"..."}
+#   delete    {"issue":N, "confirm":"delete-N"}     deletes the issue for good (needs admin on $PRIVATE); refused
+#                                                   unless confirm names the same issue
+norm() { tr '[:upper:]' '[:lower:]' <<<"$1" | tr -cd 'a-z0-9'; }
+status_option() {
+  jq -r '.fields[] | select(.name=="Status") | .options[] | "\(.id)\t\(.name)"' "$OUT/fields.json" |
+    while IFS=$'\t' read -r oid oname; do [ "$(norm "$oname")" = "$(norm "$1")" ] && echo "$oid" && break; done
+}
+# The card of an issue: from the snapshot, else added (addProjectV2ItemById returns the existing card if there is one).
+card_of() {
+  local item node
+  item=$(jq -r --argjson n "$1" --arg r "$PRIVATE" '.[] | select(.number==$n and ((.repo // "")|ascii_downcase)==($r|ascii_downcase)) | .item_id' "$OUT/board.json" 2>/dev/null | head -1)
+  [ -n "$item" ] && { echo "$item"; return 0; }
+  node=$(gh api "repos/$PRIVATE/issues/$1" --jq .node_id) || return 1
+  gh api graphql -f p="$PROJECT_ID" -f c="$node" -f query='
+    mutation($p:ID!, $c:ID!) { addProjectV2ItemById(input:{projectId:$p, contentId:$c}) { item { id } } }' \
+    --jq '.data.addProjectV2ItemById.item.id'
+}
+set_status() {
+  local option item
+  option=$(status_option "$2"); [ -n "$option" ] || { echo "the board has no column named '$2'"; return 1; }
+  item=$(card_of "$1") && [ -n "$item" ] || { echo "issue #$1 not found or could not be added to the board"; return 1; }
+  gh api graphql -f p="$PROJECT_ID" -f i="$item" -f f="$STATUS_FIELD" -f o="$option" -f query='
+    mutation($p:ID!, $i:ID!, $f:ID!, $o:String!) {
+      updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}) { projectV2Item { id } }
+    }' > /dev/null || { echo "GitHub refused the move"; return 1; }
+}
+apply_request() {
+  local f=$1 action issue number node item msg
+  action=$(jq -r '.action // "status"' "$f")
+  issue=$(jq -r '.issue // empty' "$f")
+  case "$action" in create) ;; *) [[ "$issue" =~ ^[0-9]+$ ]] || { echo "\"issue\" must be an issue number"; return 1; } ;; esac
+  case "$action" in
+    status)
+      set_status "$issue" "$(jq -r '.status // empty' "$f")" || return 1
+      echo "moved" ;;
+    add)
+      card_of "$issue" > /dev/null || { echo "issue #$issue not found"; return 1; }
+      if [ -n "$(jq -r '.status // empty' "$f")" ]; then set_status "$issue" "$(jq -r '.status' "$f")" || return 1; fi
+      echo "added" ;;
+    remove)
+      item=$(jq -r --argjson n "$issue" --arg r "$PRIVATE" '.[] | select(.number==$n and ((.repo // "")|ascii_downcase)==($r|ascii_downcase)) | .item_id' "$OUT/board.json" | head -1)
+      [ -n "$item" ] || { echo "issue #$issue is not on the board"; return 1; }
+      gh api graphql -f p="$PROJECT_ID" -f i="$item" -f query='
+        mutation($p:ID!, $i:ID!) { deleteProjectV2Item(input:{projectId:$p, itemId:$i}) { deletedItemId } }' > /dev/null ||
+        { echo "GitHub refused to remove the card"; return 1; }
+      echo "removed from the board" ;;
+    create)
+      [ -n "$(jq -r '.title // empty' "$f")" ] || { echo "\"title\" is required"; return 1; }
+      number=$(jq '{title, body: (.body // ""), labels: (.labels // []), assignees: (.assignees // [])}' "$f" |
+        gh api "repos/$PRIVATE/issues" --method POST --input - --jq .number) || { echo "GitHub refused to create the issue"; return 1; }
+      echo "$number" > "$WORK/created"
+      if [ -n "$(jq -r '.status // empty' "$f")" ]; then
+        msg=$(set_status "$number" "$(jq -r '.status' "$f")") || { echo "created #$number but: $msg"; return 1; }
+      else
+        card_of "$number" > /dev/null || { echo "created #$number but could not add it to the board"; return 1; }
+      fi
+      echo "created #$number" ;;
+    update)
+      jq -e 'has("title") or has("body") or has("state")' "$f" > /dev/null || { echo "nothing to update"; return 1; }
+      jq '{title, body, state, state_reason} | with_entries(select(.value != null))' "$f" |
+        gh api "repos/$PRIVATE/issues/$issue" --method PATCH --input - > /dev/null || { echo "GitHub refused the update"; return 1; }
+      echo "updated" ;;
+    assign|unassign)
+      jq -e '.assignees | type == "array" and length > 0' "$f" > /dev/null || { echo "\"assignees\" must list at least one login"; return 1; }
+      jq '{assignees}' "$f" | gh api "repos/$PRIVATE/issues/$issue/assignees" --method "$([ "$action" = assign ] && echo POST || echo DELETE)" --input - > /dev/null ||
+        { echo "GitHub refused to $action"; return 1; }
+      echo "${action}ed" ;;
+    label)
+      if jq -e '(.add // []) | length > 0' "$f" > /dev/null; then
+        jq '{labels: .add}' "$f" | gh api "repos/$PRIVATE/issues/$issue/labels" --method POST --input - > /dev/null || { echo "GitHub refused to add the labels"; return 1; }
+      fi
+      for name in $(jq -r '(.remove // [])[] | @uri' "$f"); do
+        gh api "repos/$PRIVATE/issues/$issue/labels/$name" --method DELETE > /dev/null 2>&1 || true
+      done
+      echo "labels changed" ;;
+    comment)
+      [ -n "$(jq -r '.body // empty' "$f")" ] || { echo "\"body\" is required"; return 1; }
+      jq '{body}' "$f" | gh api "repos/$PRIVATE/issues/$issue/comments" --method POST --input - > /dev/null || { echo "GitHub refused the comment"; return 1; }
+      echo "commented" ;;
+    delete)
+      [ "$(jq -r '.confirm // empty' "$f")" = "delete-$issue" ] || { echo "refused: \"confirm\" must be \"delete-$issue\""; return 1; }
+      node=$(gh api "repos/$PRIVATE/issues/$issue" --jq .node_id) || { echo "issue #$issue not found"; return 1; }
+      gh api graphql -f i="$node" -f query='mutation($i:ID!) { deleteIssue(input:{issueId:$i}) { clientMutationId } }' > /dev/null ||
+        { echo "GitHub refused to delete #$issue (the token needs admin on the repository)"; return 1; }
+      echo "deleted #$issue" ;;
+    *) echo "unknown action '$action'"; return 1 ;;
+  esac
+}
+
 if git clone -q --depth 1 --branch board-requests "$REMOTE" "$WORK/req" 2>/dev/null; then
-  moved=0
+  changed=0
   for f in "$WORK"/req/requests/*.json; do
     [ -e "$f" ] || continue
     id=$(basename "$f" .json)
     [ -e "$OUT/results/$id.json" ] && continue
-    issue=$(jq -r '.issue' "$f")
-    target=$(jq -r '.status' "$f")
-    norm() { tr '[:upper:]' '[:lower:]' <<<"$1" | tr -cd 'a-z0-9'; }
-    option=$(jq -r '.fields[] | select(.name=="Status") | .options[] | "\(.id)\t\(.name)"' "$OUT/fields.json" |
-      while IFS=$'\t' read -r oid oname; do [ "$(norm "$oname")" = "$(norm "$target")" ] && echo "$oid" && break; done)
-    result() { jq -n --arg id "$id" --argjson issue "$issue" --arg status "$target" --argjson ok "$1" --arg message "$2" --arg at "$NOW" \
-      '{id:$id, issue:$issue, status:$status, ok:$ok, message:$message, at:$at}' > "$OUT/results/$id.json"; }
-    if [ -z "$option" ]; then result false "the board has no column named '$target'"; continue; fi
-    item=$(jq -r --argjson n "$issue" --arg r "$PRIVATE" '.[] | select(.number==$n and ((.repo // "")|ascii_downcase)==($r|ascii_downcase)) | .item_id' "$OUT/board.json" | head -1)
-    if [ -z "$item" ]; then
-      node=$(gh api "repos/$PRIVATE/issues/$issue" --jq .node_id) || { result false "issue #$issue not found"; continue; }
-      item=$(gh api graphql -f p="$PROJECT_ID" -f c="$node" -f query='
-        mutation($p:ID!, $c:ID!) { addProjectV2ItemById(input:{projectId:$p, contentId:$c}) { item { id } } }' \
-        --jq '.data.addProjectV2ItemById.item.id') || { result false "could not add #$issue to the board"; continue; }
-    fi
-    if gh api graphql -f p="$PROJECT_ID" -f i="$item" -f f="$STATUS_FIELD" -f o="$option" -f query='
-        mutation($p:ID!, $i:ID!, $f:ID!, $o:String!) {
-          updateProjectV2ItemFieldValue(input:{projectId:$p, itemId:$i, fieldId:$f, value:{singleSelectOptionId:$o}}) { projectV2Item { id } }
-        }' > /dev/null; then
-      result true "moved"; moved=$((moved + 1))
+    rm -f "$WORK/created"
+    if ! jq -e 'type == "object"' "$f" > /dev/null 2>&1; then ok=false; message="not a JSON object"
     else
-      result false "GitHub refused the move"
+      out=$(apply_request "$f" 2>/dev/null); rc=$?
+      message=$(tail -n 1 <<<"$out")
+      if [ "$rc" -eq 0 ]; then ok=true; changed=$((changed + 1)); else ok=false; fi
     fi
+    # "created" may hold the new issue's number even when a later step of the request failed.
+    jq -n --arg id "$id" --slurpfile req "$f" --argjson ok "$ok" --arg message "${message:-failed}" --arg at "$NOW" \
+      --arg created "$(cat "$WORK/created" 2>/dev/null)" \
+      '{id:$id, action:($req[0].action // "status"), issue:($req[0].issue // (if $created != "" then ($created|tonumber) else null end)),
+        status:$req[0].status, ok:$ok, message:$message, at:$at}' > "$OUT/results/$id.json"
   done
-  [ "$moved" -gt 0 ] && [ -z "$READ_FAILED" ] && { read_board || finish false "moved cards but could not re-read the board"; }
+  [ "$changed" -gt 0 ] && [ -z "$READ_FAILED" ] && { read_board || finish false "changed cards but could not re-read the board"; }
 fi
 
 {
