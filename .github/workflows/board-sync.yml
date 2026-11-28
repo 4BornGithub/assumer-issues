@@ -1,7 +1,8 @@
 name: Board sync
 
 # Copies project board users/4BornGithub/projects/26 into the PRIVATE repo 4BornGithub/assumer-releases
-# (branch board-sync) and applies card moves requested there (branch board-requests).
+# (branch board-sync) and applies the requests written there (branch board-requests): move, add or remove a card,
+# create, update, assign, label, comment on or delete an issue. The actions are listed in .github/board-sync/sync.sh.
 # This repo is public: the logs print only "ok" or "failed", never task names, numbers or statuses.
 # It starts on demand: Claude sends a repository_dispatch (event type board-sync) whenever it needs the board
 # read or a card moved, and an hourly run catches anything missed. Only accounts with write access can send a
