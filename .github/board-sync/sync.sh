@@ -187,8 +187,12 @@ apply_request() {
       echo "updated" ;;
     assign|unassign)
       jq -e '.assignees | type == "array" and length > 0' "$f" > /dev/null || { echo "\"assignees\" must list at least one login"; return 1; }
-      jq '{assignees}' "$f" | gh api "repos/$PRIVATE/issues/$issue/assignees" --method "$([ "$action" = assign ] && echo POST || echo DELETE)" --input - > /dev/null ||
-        { echo "GitHub refused to $action"; return 1; }
+      now=$(jq '{assignees}' "$f" | gh api "repos/$PRIVATE/issues/$issue/assignees" --method "$([ "$action" = assign ] && echo POST || echo DELETE)" --input - \
+        --jq '[.assignees[].login | ascii_downcase]') || { echo "GitHub refused to $action"; return 1; }
+      # GitHub answers success but silently skips a login that cannot be assigned (no access to the repository).
+      missed=$(jq -r --argjson now "$now" --arg a "$action" '[.assignees[] | select(((ascii_downcase) as $l | $now | index($l)) == null) ] as $out
+        | (if $a == "assign" then $out else [.assignees[] | select(((ascii_downcase) as $l | $now | index($l)) != null)] end) | join(", ")' "$f")
+      [ -z "$missed" ] || { [ "$action" = assign ] && echo "not assigned: $missed (GitHub skips a login without access to $PRIVATE)" || echo "still assigned: $missed"; return 1; }
       echo "${action}ed" ;;
     label)
       if jq -e '(.add // []) | length > 0' "$f" > /dev/null; then
