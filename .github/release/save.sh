@@ -15,7 +15,7 @@ for i in 1 2 3 4 5 6; do
   dest="$OUT/results/$RUN_KEY/$job"
   rm -rf "$dest" && mkdir -p "$dest" && cp -R "$LOGS/." "$dest/"
   git -C "$OUT" add -A
-  git -C "$OUT" -c user.name=Bhautik-4B -c user.email=4bornbhautik@gmail.com commit -qm "release $RUN_KEY $job" || exit 1
+  git -C "$OUT" -c user.name=Bhautik-10 -c user.email=bhautik.4born.dev@gmail.com commit -qm "release $RUN_KEY $job" || exit 1
   auth git -C "$OUT" push -q "https://github.com/$PRIVATE.git" HEAD:os-results && exit 0
   sleep $((i * 4 + RANDOM % 5))
 done
