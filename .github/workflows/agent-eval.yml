@@ -1,0 +1,153 @@
+name: Agent eval
+
+# Runs Assumer's real-user evaluation (bun eval/run.ts in the PRIVATE repo 4BornGithub/Assumer) against a REAL model,
+# signed in to console.assumer.in with an Assumer CI token. This repo is public, so it holds only this workflow and the
+# generic runner in .github/agent-eval/: Assumer is cloned at run time into runner temp space, and results.json, the
+# report, the transcripts and the logs are scrubbed of token-like strings and pushed to the PRIVATE repo
+# 4BornGithub/assumer-releases, branch eval-results, runs/<date>-<run id>/<os>/<surface>/. Nothing is uploaded as
+# an artifact; the logs print only step names and ok/failed, and the job summary only a counts table.
+# Only accounts with write access can start it (workflow_dispatch); no issue, comment or pull request can.
+# Every run spends model usage on the account behind ASSUMER_EVAL_TOKEN. See .github/agent-eval/README.md.
+on:
+  workflow_dispatch:
+    inputs:
+      scenario: { description: "scenario id, or all", required: true, default: "all" }
+      surface:
+        description: "surface to drive"
+        required: true
+        default: cli
+        type: choice
+        options: [cli, tui, both]
+      model: { description: "provider/model; empty = the account's default model", required: false, default: "" }
+      ref: { description: "Assumer git ref to test (branch, tag or sha)", required: true, default: "main" }
+      runs:
+        description: "runs per scenario (repeat to spot flakiness)"
+        required: true
+        default: "1"
+        type: choice
+        options: ["1", "2", "3"]
+      os:
+        description: "runners; macOS and Windows run the CLI surface only"
+        required: true
+        default: ubuntu
+        type: choice
+        options: [ubuntu, ubuntu+macos+windows]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: agent-eval
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      scenario: ${{ steps.plan.outputs.scenario }}
+      model: ${{ steps.plan.outputs.model }}
+      ref: ${{ steps.plan.outputs.ref }}
+      runs: ${{ steps.plan.outputs.runs }}
+      run_key: ${{ steps.plan.outputs.run_key }}
+    steps:
+      - name: Check secrets
+        env:
+          EVAL_TOKEN: ${{ secrets.ASSUMER_EVAL_TOKEN }}
+          PROJECT_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+        run: |
+          ok=1
+          if [ -z "$EVAL_TOKEN" ]; then
+            echo "::error::The ASSUMER_EVAL_TOKEN secret is not set. Add an Assumer CI token (dashboard > Sign-ins > CI tokens) as the repository secret ASSUMER_EVAL_TOKEN; see .github/agent-eval/README.md."
+            ok=0
+          fi
+          if [ -z "$PROJECT_TOKEN" ]; then echo "::error::The PROJECT_TOKEN secret is not set."; ok=0; fi
+          [ "$ok" = 1 ] && echo ok || exit 1
+      - name: Validate request
+        id: plan
+        env:
+          IN_SCENARIO: ${{ inputs.scenario }}
+          IN_SURFACE: ${{ inputs.surface }}
+          IN_MODEL: ${{ inputs.model }}
+          IN_REF: ${{ inputs.ref }}
+          IN_RUNS: ${{ inputs.runs }}
+          IN_OS: ${{ inputs.os }}
+        run: |
+          set -u
+          fail() { echo "failed: $1"; exit 1; }
+          [[ "$IN_SCENARIO" =~ ^[A-Za-z0-9._-]+$ ]] || fail "scenario must be an id or all"
+          [[ "$IN_SURFACE" =~ ^(cli|tui|both)$ ]] || fail "surface must be cli, tui or both"
+          [[ -z "$IN_MODEL" || "$IN_MODEL" =~ ^[A-Za-z0-9._:-]+/[A-Za-z0-9._:/-]+$ ]] || fail "model must be provider/model or empty"
+          [[ "$IN_MODEL" != scripted ]] || fail "this workflow runs a real model; use the harness locally for scripted"
+          ref=${IN_REF:-main}
+          [[ "$ref" =~ ^[A-Za-z0-9._/-]+$ && "$ref" != *..* ]] || fail "bad ref"
+          [[ "$IN_RUNS" =~ ^[1-3]$ ]] || fail "runs must be 1, 2 or 3"
+          case "$IN_SURFACE" in both) surfaces="cli tui" ;; *) surfaces=$IN_SURFACE ;; esac
+          case "$IN_OS" in ubuntu) oses="ubuntu-latest" ;; ubuntu+macos+windows) oses="ubuntu-latest macos-latest windows-latest" ;; *) fail "bad os" ;; esac
+          rows=()
+          for o in $oses; do
+            for s in $surfaces; do
+              # The TUI surface is driven through a Linux pty; other runners take the CLI surface only.
+              [ "$s" = tui ] && [ "$o" != ubuntu-latest ] && continue
+              rows+=("{\"os\":\"$o\",\"surface\":\"$s\"}")
+            done
+          done
+          [ ${#rows[@]} -gt 0 ] || fail "nothing to run"
+          matrix=$(printf '%s\n' "${rows[@]}" | jq -sc '{include: .}')
+          {
+            echo "matrix=$matrix"; echo "scenario=$IN_SCENARIO"; echo "model=$IN_MODEL"; echo "ref=$ref"
+            echo "runs=$IN_RUNS"; echo "run_key=$(date -u +%Y-%m-%d)-$GITHUB_RUN_ID"
+          } >> "$GITHUB_OUTPUT"
+          echo ok
+
+  eval:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+      REF: ${{ needs.plan.outputs.ref }}
+      SCENARIO: ${{ needs.plan.outputs.scenario }}
+      SURFACE: ${{ matrix.surface }}
+      MODEL: ${{ needs.plan.outputs.model }}
+      RUNS: ${{ needs.plan.outputs.runs }}
+      RUN_KEY: ${{ needs.plan.outputs.run_key }}
+      OS_LABEL: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false, sparse-checkout: .github/agent-eval }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - name: Clone Assumer
+        timeout-minutes: 10
+        run: bash .github/agent-eval/eval.sh clone
+      - name: Install dependencies
+        timeout-minutes: 15
+        run: bash .github/agent-eval/eval.sh install
+      - name: Run the eval with a real model
+        id: eval
+        timeout-minutes: 55
+        env:
+          EVAL_TOKEN: ${{ secrets.ASSUMER_EVAL_TOKEN }}
+        run: bash .github/agent-eval/eval.sh run
+      - name: Publish results to the private repo
+        if: always()
+        timeout-minutes: 5
+        env:
+          EVAL_TOKEN: ${{ secrets.ASSUMER_EVAL_TOKEN }}
+          JOB_STATUS: ${{ job.status }}
+        run: if bash .github/agent-eval/eval.sh publish > /dev/null 2>&1; then echo ok; else echo failed; exit 1; fi
+      - name: Counts summary
+        if: always()
+        run: if bash .github/agent-eval/eval.sh summary > /dev/null 2>&1; then echo ok; else echo failed; fi
