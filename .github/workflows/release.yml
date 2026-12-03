@@ -12,13 +12,15 @@ name: Release
 #   stage npm-check    read-only NPM_TOKEN check (whoami, 2FA mode, package access) and a dry run with the token
 #   stage npm-publish  the real npm publish; needs the NPM_TOKEN secret and confirm = publish-<version>
 #   stage publish      publishes the DRAFT v<version> and marks it latest, after checking its 15 files; needs confirm = release-<version>
+#   stage test         a TEST Windows desktop app ("Assumer Dev", dev channel: installs beside the released app, never
+#                      updates itself) into the DRAFT "Assumer Dev test <version>"; <version> is only a label, not a release
 #   repository_dispatch  event_type release, client_payload {stage, version, ref, only, confirm}
 on:
   repository_dispatch:
     types: [release]
   workflow_dispatch:
     inputs:
-      stage: { description: "draft | build | npm-dry-run | npm-check | npm-publish | publish", required: true, default: "build" }
+      stage: { description: "draft | build | npm-dry-run | npm-check | npm-publish | publish | test", required: true, default: "build" }
       version: { description: "release version, e.g. 1.1.10", required: true }
       ref: { description: "Assumer git ref (branch, tag or sha)", required: true }
       only: { description: "build stage: space-separated subset of 'cli desktop'", required: false, default: "cli desktop" }
@@ -49,7 +51,7 @@ jobs:
         run: |
           set -u
           fail() { echo failed; exit 1; }
-          [[ "$IN_STAGE" =~ ^(draft|build|npm-dry-run|npm-check|npm-publish|publish)$ ]] || fail
+          [[ "$IN_STAGE" =~ ^(draft|build|npm-dry-run|npm-check|npm-publish|publish|test)$ ]] || fail
           [[ "$IN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail
           [[ "$IN_REF" =~ ^[A-Za-z0-9._/-]+$ && "$IN_REF" != *..* ]] || fail
           cli=false; desktop=false
@@ -78,7 +80,7 @@ jobs:
           [ "$CONFIRM" = "release-$VERSION" ] || { echo failed; exit 1; }
           bash .github/release/step.sh publish .github/release/preflight.sh publish
       - name: Check the release exists (a draft, for the build stage)
-        if: steps.plan.outputs.stage != 'publish'
+        if: steps.plan.outputs.stage != 'publish' && steps.plan.outputs.stage != 'test'
         env: { GH_TOKEN: "${{ secrets.PROJECT_TOKEN }}", VERSION: "${{ steps.plan.outputs.version }}" }
         run: |
           if [[ "${{ steps.plan.outputs.stage }}" == npm-* ]]; then w=release-any; else w=release-draft; fi
@@ -193,6 +195,43 @@ jobs:
         if: always()
         env: { JOB_STATUS: "${{ job.status }}" }
         run: if bash .github/release/save.sh desktop > /dev/null 2>&1; then echo ok; else echo failed; fi
+
+  desktop-test:
+    needs: plan
+    if: needs.plan.outputs.stage == 'test'
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ secrets.PROJECT_TOKEN }}
+      VERSION: ${{ needs.plan.outputs.version }}
+      REF: ${{ needs.plan.outputs.ref }}
+      RUN_KEY: test-${{ needs.plan.outputs.run_key }}
+    steps:
+      - uses: actions/checkout@v5
+        with: { persist-credentials: false, sparse-checkout: .github/release }
+      - uses: oven-sh/setup-bun@v2
+        with: { bun-version: 1.3.14 }
+      - uses: actions/setup-node@v5
+        with: { node-version: 22 }
+      - name: Clone Assumer
+        run: bash .github/release/step.sh test-clone .github/release/desktop-test.sh clone
+      - name: Install dependencies
+        run: bash .github/release/step.sh test-install .github/release/desktop-test.sh install
+      - name: Build (ASSUMER_CHANNEL=dev)
+        run: bash .github/release/step.sh test-build .github/release/desktop-test.sh build
+      - name: Package for Windows
+        run: bash .github/release/step.sh test-package .github/release/desktop-test.sh package
+      - name: Check fuses and that there is no update feed
+        run: bash .github/release/step.sh test-check .github/release/desktop-test.sh check
+      - name: Upload the installer to the draft test release
+        run: bash .github/release/step.sh test-upload .github/release/desktop-test.sh upload
+      - name: Save logs
+        if: always()
+        env: { JOB_STATUS: "${{ job.status }}" }
+        run: if bash .github/release/save.sh desktop-test > /dev/null 2>&1; then echo ok; else echo failed; fi
 
   npm-dry-run:
     needs: plan
